@@ -1,4 +1,2 @@
-/firmware.zip
-/firmware/.vscode/
-/osc-host/
-/other/
+__pycache__/
+*.pyc

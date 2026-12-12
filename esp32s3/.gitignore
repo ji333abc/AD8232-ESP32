@@ -1,0 +1,7 @@
+/build*/
+/sdkconfig
+/sdkconfig.old
+/main/ecg_wifi.local.h
+/.vscode/
+/captures/
+/tests/data/
