@@ -140,6 +140,7 @@ static esp_err_t configure_access_point(void)
             .ssid_len = sizeof(ECG_WIFI_SSID) - 1,
             .password = ECG_WIFI_PASSWORD,
             .channel = 1,
+            .beacon_interval = ECG_WIFI_BEACON_TU,
             .max_connection = 4,
             .authmode = WIFI_AUTH_WPA2_PSK,
         },

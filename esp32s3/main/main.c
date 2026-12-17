@@ -4,6 +4,7 @@
 
 #include "board_config.h"
 #include "driver/gpio.h"
+#include "driver/gptimer.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "driver/uart.h"
@@ -11,8 +12,10 @@
 #include "ecg_sim.h"
 #if ECG_WIFI
 #include "ecg_web.h"
+#include "esp_wifi.h"
 #endif
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_system.h"
@@ -24,6 +27,10 @@
 #define UART_OUTPUT_ENABLED (ECG_UART_OUTPUT || ECG_DIAGNOSTICS)
 
 enum {
+    CLOCK_TICKS_PER_US = 10,
+    CLOCK_HZ = CLOCK_TICKS_PER_US * 1000000,
+    SAMPLE_PERIOD_TICKS = (CLOCK_HZ + ECG_SAMPLE_HZ / 2) / ECG_SAMPLE_HZ,
+    SAMPLE_PERIOD_US = (1000000 + ECG_SAMPLE_HZ / 2) / ECG_SAMPLE_HZ,
     ADS1115_REG_CONVERSION = 0x00,
     ADS1115_REG_CONFIG = 0x01,
     ADS1115_OS = 1u << 15,
@@ -51,6 +58,10 @@ typedef struct {
     uint32_t adc_errors;
     uint32_t timeouts;
     uint32_t missed_ticks;
+    uint32_t busy_skips;
+    uint32_t ready_recoveries;
+    uint32_t max_jitter_us;
+    uint32_t max_wake_us;
     uint32_t queue_drops;
     uint32_t lcd_drops;
     uint32_t rate_hundredths;
@@ -61,6 +72,7 @@ typedef struct {
 } diagnostics_t;
 
 static i2c_master_dev_handle_t adc;
+static gptimer_handle_t sample_clock;
 static QueueHandle_t sample_queue;
 static QueueHandle_t diagnostics_queue;
 
@@ -140,20 +152,38 @@ static esp_err_t ads1115_read_result(uint16_t config, sample_t *sample)
     return err;
 }
 
-static bool ads1115_advance(capture_t *pending, capture_t *next, bool have_pending)
+static bool ads1115_advance(capture_t *pending, capture_t *next, bool have_pending,
+                            diagnostics_t *report, int64_t tick_start)
 {
     uint16_t config = 0;
-    esp_err_t ready = ads1115_read_register(ADS1115_REG_CONFIG, &config);
-    if (ready == ESP_OK && !(config & ADS1115_OS)) {
-        // A delayed trigger can still be converting at the next tick. Keep its
-        // original sequence and skip this trigger without discarding that shot.
-        if (have_pending && pending->status == ESP_OK &&
-            esp_timer_get_time() - pending->sample.timestamp_us < ECG_CONVERSION_TIMEOUT_US) {
+    const bool awaiting_result = have_pending && pending->status == ESP_OK;
+    esp_err_t ready;
+    for (unsigned retry = 0; ; ++retry) {
+        ready = ads1115_read_register(ADS1115_REG_CONFIG, &config);
+        if (ready != ESP_OK) {
+            break;
+        }
+        if (config & ADS1115_OS) {
+            if (retry) {
+                ++report->ready_recoveries;
+            }
+            break;
+        }
+        const int64_t now = esp_timer_get_time();
+        const int64_t age = now - pending->sample.timestamp_us;
+        if (!awaiting_result || age >= ECG_CONVERSION_TIMEOUT_US) {
+            ready = ESP_ERR_TIMEOUT;
+            break;
+        }
+        // A delayed start leaves less than one conversion time until this
+        // tick. Budget from the actual alarm, including task wake latency.
+        // Leave time for the result read, next trigger and its conversion.
+        if (age >= 1600 || retry >= 10 || now - tick_start >= SAMPLE_PERIOD_US - 1600) {
+            ++report->busy_skips;
             return false;
         }
-        ready = ESP_ERR_TIMEOUT;
     }
-    if (have_pending && pending->status == ESP_OK) {
+    if (awaiting_result) {
         // Retrieve the old result before starting another conversion.
         pending->status = ready == ESP_OK ? ads1115_read_result(config, &pending->sample) : ready;
     }
@@ -182,7 +212,15 @@ static void sampling_task(void *arg)
             capture.sample.timestamp_us = esp_timer_get_time();
             capture.sample.raw = ecg_simulated_raw(sequence);
         } else {
-            if (!ads1115_advance(&pending, &capture, have_pending)) {
+            // The counter reloads at each hardware alarm, before ISR dispatch.
+            uint64_t phase_ticks;
+            const int64_t wake = esp_timer_get_time();
+            ESP_ERROR_CHECK(gptimer_get_raw_count(sample_clock, &phase_ticks));
+            const uint32_t phase_us = (uint32_t)phase_ticks / CLOCK_TICKS_PER_US;
+            if (ECG_DIAGNOSTICS && phase_us > report.max_wake_us) {
+                report.max_wake_us = phase_us;
+            }
+            if (!ads1115_advance(&pending, &capture, have_pending, &report, wake - phase_us)) {
                 ++report.missed_ticks;
                 continue;
             }
@@ -200,6 +238,15 @@ static void sampling_task(void *arg)
         report.lod_plus = capture.lod_plus;
         report.lod_minus = capture.lod_minus;
         if (report.adc_status == ESP_OK) {
+            if (ECG_DIAGNOSTICS && report.latest.timestamp_us && sample.sequence - report.latest.sequence == 1) {
+                // Compare consecutive trigger timestamps, excluding known gaps.
+                const int64_t interval = sample.timestamp_us - report.latest.timestamp_us;
+                const int64_t error = interval - SAMPLE_PERIOD_US;
+                const uint32_t jitter = (uint32_t)(error < 0 ? -error : error);
+                if (jitter > report.max_jitter_us) {
+                    report.max_jitter_us = jitter;
+                }
+            }
             report.latest = sample;
             successes++;
             if (UART_OUTPUT_ENABLED && xQueueSend(sample_queue, &sample, 0) != pdPASS) {
@@ -228,6 +275,8 @@ static void sampling_task(void *arg)
             }
             if (ECG_DIAGNOSTICS) {
                 xQueueOverwrite(diagnostics_queue, &report);
+                report.max_jitter_us = 0;
+                report.max_wake_us = 0;
             }
 #if ECG_WIFI
             const ecg_web_stats_t stats = {
@@ -246,9 +295,22 @@ static void sampling_task(void *arg)
 
 static void uart_task(void *arg)
 {
+    uint32_t previous = 0;
+    bool have_previous = false;
     for (;;) {
         sample_t sample;
         if (xQueueReceive(sample_queue, &sample, pdMS_TO_TICKS(20)) == pdPASS) {
+            if (ECG_DIAGNOSTICS && have_previous && sample.sequence - previous != 1) {
+                char marker[80];
+                const int size = snprintf(marker, sizeof(marker),
+                    "# gap prev=%" PRIu32 " next=%" PRIu32 " missing=%" PRIu32 "\r\n",
+                    previous, sample.sequence, sample.sequence - previous - 1);
+                if (size > 0 && size < (int)sizeof(marker)) {
+                    uart_write_bytes(BOARD_UART, marker, size);
+                }
+            }
+            previous = sample.sequence;
+            have_previous = true;
             char line[12];
             const int length = snprintf(line, sizeof(line), "%d\r\n", (int)sample.raw);
             uart_write_bytes(BOARD_UART, line, length);
@@ -256,16 +318,19 @@ static void uart_task(void *arg)
 
         diagnostics_t report;
         if (ECG_DIAGNOSTICS && xQueueReceive(diagnostics_queue, &report, 0) == pdPASS) {
-            char line[256];
+            char line[352];
             const int length = snprintf(
                 line, sizeof(line),
                 "# hz=%" PRIu32 ".%02" PRIu32 " seq=%" PRIu32 " t_us=%" PRId64
                 " adc=%s errors=%" PRIu32 " timeouts=%" PRIu32 " missed=%" PRIu32
+                " busy_skips=%" PRIu32 " ready_recoveries=%" PRIu32 " max_jitter_us=%" PRIu32
+                " max_wake_us=%" PRIu32
                 " drops=%" PRIu32 " lcd_drops=%" PRIu32 " lod_plus=%d lod_minus=%d\r\n",
                 report.rate_hundredths / 100, report.rate_hundredths % 100,
                 report.latest.sequence, report.latest.timestamp_us,
                 esp_err_to_name(report.adc_status), report.adc_errors, report.timeouts,
-                report.missed_ticks, report.queue_drops, report.lcd_drops, report.lod_plus, report.lod_minus);
+                report.missed_ticks, report.busy_skips, report.ready_recoveries, report.max_jitter_us,
+                report.max_wake_us, report.queue_drops, report.lcd_drops, report.lod_plus, report.lod_minus);
             if (length > 0 && length < (int)sizeof(line)) {
                 uart_write_bytes(BOARD_UART, line, length);
             }
@@ -273,9 +338,34 @@ static void uart_task(void *arg)
     }
 }
 
-static void sampling_tick(void *task)
+static bool IRAM_ATTR sampling_tick(gptimer_handle_t timer, const gptimer_alarm_event_data_t *event,
+                                    void *task)
 {
-    xTaskNotifyGive((TaskHandle_t)task);
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR((TaskHandle_t)task, &wake);
+    return wake == pdTRUE;
+}
+
+static void start_sample_clock(TaskHandle_t sampler)
+{
+    // Hardware reload keeps the cadence independent of other esp_timer callbacks.
+    // Only notify here, all I2C and queue work stays in sampling_task.
+    const gptimer_config_t config = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = CLOCK_HZ,
+    };
+    const gptimer_event_callbacks_t callbacks = {.on_alarm = sampling_tick};
+    const gptimer_alarm_config_t alarm = {
+        .alarm_count = SAMPLE_PERIOD_TICKS,
+        .reload_count = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    ESP_ERROR_CHECK(gptimer_new_timer(&config, &sample_clock));
+    ESP_ERROR_CHECK(gptimer_register_event_callbacks(sample_clock, &callbacks, sampler));
+    ESP_ERROR_CHECK(gptimer_set_alarm_action(sample_clock, &alarm));
+    ESP_ERROR_CHECK(gptimer_enable(sample_clock));
+    ESP_ERROR_CHECK(gptimer_start(sample_clock));
 }
 
 static void board_init(void)
@@ -345,6 +435,27 @@ static esp_err_t play_startup_beeps(void)
     return ESP_OK;
 }
 
+#if ECG_WIFI
+static void start_network(void)
+{
+    const esp_err_t status = ecg_web_start();
+    if (ECG_DIAGNOSTICS) {
+        char line[96];
+        const int length = snprintf(line, sizeof(line), "# boot wifi=%s beacon_tu=%d\r\n",
+                                    esp_err_to_name(status), ECG_WIFI_BEACON_TU);
+        if (length > 0 && length < (int)sizeof(line)) {
+            uart_write_bytes(BOARD_UART, line, length);
+        }
+    }
+}
+
+static void network_init_task(void *arg)
+{
+    start_network();
+    vTaskDelete(NULL);
+}
+#endif
+
 void app_main(void)
 {
     board_init();
@@ -379,15 +490,7 @@ void app_main(void)
                                           ECG_SAMPLE_TASK_PRIORITY, &sampler, ECG_SAMPLE_TASK_CORE) == pdPASS
                     ? ESP_OK : ESP_ERR_NO_MEM);
 
-    const esp_timer_create_args_t timer_config = {
-        .callback = sampling_tick,
-        .arg = sampler,
-        .name = "ecg_sample",
-    };
-    esp_timer_handle_t timer;
-    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));
-    const uint64_t period_us = (1000000u + ECG_SAMPLE_HZ / 2) / ECG_SAMPLE_HZ;
-    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, period_us));
+    start_sample_clock(sampler);
     if (ECG_DIAGNOSTICS) {
         static const char ready[] = "# boot acquisition ready\r\n";
         uart_write_bytes(BOARD_UART, ready, sizeof(ready) - 1);
@@ -396,14 +499,11 @@ void app_main(void)
         ESP_ERROR_CHECK_WITHOUT_ABORT(play_startup_beeps());
     }
 #if ECG_WIFI
-    const esp_err_t web_status = ecg_web_start();
-    if (ECG_DIAGNOSTICS) {
-        char line[96];
-        const int length = snprintf(line, sizeof(line), "# boot wifi=%s\r\n",
-                                    esp_err_to_name(web_status));
-        if (length > 0 && length < (int)sizeof(line)) {
-            uart_write_bytes(BOARD_UART, line, length);
-        }
+    // Allocate network resources on the Wi-Fi core too. Keep the original
+    // synchronous startup as a fallback if the temporary stack cannot fit.
+    if (xTaskCreatePinnedToCore(network_init_task, "ecg_wifi_init", 5120, NULL, 2, NULL,
+                                WIFI_TASK_CORE_ID) != pdPASS) {
+        start_network();
     }
 #endif
 }

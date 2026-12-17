@@ -1,9 +1,10 @@
 #include "ecg_filter.h"
 
 #include <math.h>
+#include <stddef.h>
 
 void ecg_filter_init(ecg_filter_t *filter, float sample_rate, float notch_hz,
-                     float notch_q, float lowpass_hz, float baseline_hz, int32_t spike_step,
+                     float notch_q, float lowpass_hz, int32_t spike_step,
                      int32_t spike_neighbors)
 {
     // Normalize the W3C/RBJ biquad coefficients by a0 once at startup.
@@ -29,19 +30,18 @@ void ecg_filter_init(ecg_filter_t *filter, float sample_rate, float notch_hz,
             .b0 = 0.5f * lowpass_b1, .b1 = lowpass_b1, .b2 = 0.5f * lowpass_b1,
             .a1 = -2.0f * lowpass_cos * lowpass_gain, .a2 = (1.0f - lowpass_alpha) * lowpass_gain,
         },
-        .baseline_alpha = -expm1f(-radians_per_hz * baseline_hz),
-        .baseline_reset_gap = (uint32_t)(sample_rate / 2.0f),
         .spike_step = spike_step,
         .spike_neighbors = spike_neighbors,
     };
+    filter->display_notch = filter->notch;
 }
 
 void ecg_filter_reset(ecg_filter_t *filter)
 {
     filter->has_pending = false;
+    filter->before_previous.valid = false;
     filter->previous.valid = false;
     filter->primed = false;
-    filter->baseline_primed = false;
 }
 
 static float biquad_sample(ecg_biquad_t *stage, float input)
@@ -50,6 +50,16 @@ static float biquad_sample(ecg_biquad_t *stage, float input)
     stage->z1 = stage->b1 * input - stage->a1 * output + stage->z2;
     stage->z2 = stage->b2 * input - stage->a2 * output;
     return output;
+}
+
+static float filter_code(ecg_filter_t *filter, float code, int32_t *detector_code)
+{
+    const float notched = biquad_sample(&filter->notch, code - filter->reference);
+    const float smoothed = biquad_sample(&filter->lowpass, notched);
+    if (detector_code) {
+        *detector_code = (int32_t)lroundf(smoothed + filter->reference);
+    }
+    return biquad_sample(&filter->display_notch, smoothed) + filter->reference;
 }
 
 static bool isolated_spike(const ecg_filter_t *filter, int32_t left, int32_t center, int32_t right)
@@ -63,7 +73,8 @@ static bool isolated_spike(const ecg_filter_t *filter, int32_t left, int32_t cen
             (from_left <= -filter->spike_step && from_right <= -filter->spike_step));
 }
 
-bool ecg_filter_push(ecg_filter_t *filter, ecg_wave_sample_t input, ecg_wave_sample_t *result)
+bool ecg_filter_push(ecg_filter_t *filter, ecg_wave_sample_t input, ecg_wave_sample_t *result,
+                     int32_t *detector_code)
 {
     if (!filter->has_pending) {
         filter->pending = input;
@@ -73,6 +84,7 @@ bool ecg_filter_push(ecg_filter_t *filter, ecg_wave_sample_t input, ecg_wave_sam
 
     const ecg_wave_sample_t center = filter->pending;
     const ecg_wave_sample_t left = filter->previous;
+    const ecg_wave_sample_t outer_left = filter->before_previous;
     const bool left_contiguous = left.valid && center.sequence - left.sequence == 1;
     const bool right_contiguous = input.valid && input.sequence - center.sequence == 1;
     const bool spike = center.valid && left_contiguous && right_contiguous &&
@@ -80,11 +92,21 @@ bool ecg_filter_push(ecg_filter_t *filter, ecg_wave_sample_t input, ecg_wave_sam
 
     *result = center;
     result->valid = center.valid && !spike;
+    result->gap_compensated = result->valid && filter->primed && left.valid &&
+                              center.sequence - left.sequence == 2 && right_contiguous &&
+                              outer_left.valid && left.sequence - outer_left.sequence == 1;
     filter->pending = input;
+    filter->before_previous = left;
     filter->previous = center;
     filter->previous.valid = result->valid;
 
-    if (!result->valid || !left_contiguous) {
+    if (result->gap_compensated) {
+        // Cubic interpolation at t=0 from t=-2,-1,+1,+2. Advance only the
+        // IIRs. Never publish the estimate or use it as a beat candidate.
+        const float midpoint = 0.5f * (left.code + center.code);
+        const float estimate = midpoint + (left.code + center.code - outer_left.code - input.code) / 6.0f;
+        filter_code(filter, estimate >= INT16_MIN && estimate <= INT16_MAX ? estimate : midpoint, NULL);
+    } else if (!result->valid || !left_contiguous) {
         filter->primed = false;
     }
     if (result->valid) {
@@ -93,27 +115,10 @@ bool ecg_filter_push(ecg_filter_t *filter, ecg_wave_sample_t input, ecg_wave_sam
             filter->reference = (float)center.code;
             filter->notch.z1 = filter->notch.z2 = 0.0f;
             filter->lowpass.z1 = filter->lowpass.z2 = 0.0f;
+            filter->display_notch.z1 = filter->display_notch.z2 = 0.0f;
             filter->primed = true;
         }
-        const float centered = center.code - filter->reference;
-        const float notched = biquad_sample(&filter->notch, centered);
-        const float smoothed = biquad_sample(&filter->lowpass, notched);
-        result->code = (int32_t)lroundf(smoothed + filter->reference);
+        result->code = (int32_t)lroundf(filter_code(filter, (float)center.code, detector_code));
     }
     return true;
-}
-
-void ecg_filter_remove_baseline(ecg_filter_t *filter, ecg_wave_sample_t *sample)
-{
-    if (!sample->valid) {
-        return;
-    }
-    // Hold the estimate through short gaps. Reacquire it after half a second without data.
-    if (!filter->baseline_primed || sample->sequence - filter->baseline_sequence >= filter->baseline_reset_gap) {
-        filter->baseline = (float)sample->code;
-        filter->baseline_primed = true;
-    }
-    filter->baseline_sequence = sample->sequence;
-    filter->baseline += filter->baseline_alpha * (sample->code - filter->baseline);
-    sample->code = (int32_t)lroundf(sample->code - filter->baseline);
 }

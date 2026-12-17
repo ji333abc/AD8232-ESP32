@@ -42,6 +42,17 @@
     #pulse { color: #815d53; font-size: 18px; }
     #pulse[data-beat="true"] { color: #ffd297; }
     #bpm { color: #e6efed; font-size: 23px; }
+    #invert {
+      margin-left: auto;
+      border: 1px solid #416669;
+      border-radius: 6px;
+      padding: 9px 13px;
+      background: #15282a;
+      color: #a6e6d4;
+      cursor: pointer;
+      font: inherit;
+    }
+    #invert[aria-pressed="true"] { color: #ffd297; border-color: #8f7045; }
     section { margin-top: 22px; background: #121c1e; border: 1px solid #2d4143; border-radius: 10px; overflow: hidden; }
     .scale {
       display: flex;
@@ -71,11 +82,12 @@
       <span>估算心率</span>
       <strong id="bpm">--</strong>
       <span>BPM</span>
+      <button type="button" id="invert" aria-pressed="false">上下翻转</button>
     </div>
     <section aria-label="实时波形">
       <div class="scale">
         <span id="timebase">实时波形</span>
-        <span>去基线差分波形 · mV</span>
+        <span>平滑后差分波形 · mV</span>
       </div>
       <canvas id="wave" role="img" aria-label="AD8232 实时差分电压波形"></canvas>
     </section>
@@ -89,9 +101,17 @@
     const acquisitionStats = document.querySelector('#acquisition-stats');
     const bpm = document.querySelector('#bpm');
     const pulse = document.querySelector('#pulse');
+    const invert = document.querySelector('#invert');
+    let inverted = false;
+    invert.addEventListener('click', () => {
+      inverted = !inverted;
+      invert.setAttribute('aria-pressed', String(inverted));
+      invert.textContent = inverted ? '已翻转 · 复原' : '上下翻转';
+      draw();
+    });
     const headerBytes = 8;
     const missing = -2147483648;
-    const minVoltageStepMv = 50;
+    const minVoltageStepMv = 5;
     const signals = [
       ['等待采样', 'wait'],
       ['实时采样', 'live'],
@@ -157,8 +177,8 @@
         peakMv = Math.max(peakMv, Math.abs(code) / codesPerMv);
       }
       if (hasData) {
-        const requiredStep = Math.max(minVoltageStepMv,
-          Math.ceil(peakMv / (2 * minVoltageStepMv)) * minVoltageStepMv);
+        const requiredStep = peakMv <= 10 ? minVoltageStepMv : peakMv <= 20 ? 10 :
+          peakMv <= 40 ? 20 : Math.ceil(peakMv / 100) * 50;
         const now = performance.now();
         // Expand immediately. Zoom in only after the larger range has held for a full window.
         const canZoomIn = now >= zoomInAfter && peakMv <= 1.5 * voltageStepMv;
@@ -188,6 +208,8 @@
           ctx.fillText((i / 5 - seconds) + ' s', x, bottom + 15);
         }
       }
+      // Mirror the scale too, so each point keeps the measured voltage sign.
+      const direction = inverted ? -1 : 1;
       ctx.textAlign = 'right';
       for (let i = 0; i <= 4; i++) {
         const y = top + i * (bottom - top) / 4;
@@ -196,7 +218,7 @@
         ctx.moveTo(left, y);
         ctx.lineTo(right, y);
         ctx.stroke();
-        if (hasData) ctx.fillText((2 - i) * voltageStepMv, left - 7, y);
+        if (hasData) ctx.fillText(direction * (2 - i) * voltageStepMv, left - 7, y);
       }
       if (!hasData) return;
 
@@ -206,7 +228,7 @@
       let join = false;
       const dx = (right - left) / (sampleHz * seconds);
       const voltageY = (code) => (top + bottom) / 2 -
-        code * (bottom - top) / (4 * voltageStepMv * codesPerMv);
+        direction * code * (bottom - top) / (4 * voltageStepMv * codesPerMv);
       for (let i = 0; i < samples.length; i++) {
         if (samples[i] === missing) {
           join = false;
@@ -305,7 +327,11 @@
           if (!usable) pulseUntil = 0;
           setHeartRate(usable ? heartRate : 0, now < pulseUntil);
           showStats(response.headers.get('X-ECG-Stats'));
-          setStatus(...signals[signal]);
+          if (signal === 1 && !heartRate && samples.length >= 2 * rate && voltageStepMv <= 10) {
+            setStatus('信号幅度低，未检测到稳定心率', 'warning');
+          } else {
+            setStatus(...signals[signal]);
+          }
         }
       } catch {
         lastSequence = undefined;

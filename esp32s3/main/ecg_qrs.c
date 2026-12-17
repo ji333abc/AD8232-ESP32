@@ -186,7 +186,9 @@ bool ecg_qrs_push(ecg_qrs_t *qrs, ecg_wave_sample_t sample, uint32_t *peak_seque
     if (!qrs->state.primed || gap > ticks(qrs, MAX_SHORT_GAP_MS)) {
         ecg_qrs_reset(qrs);
         restart_envelope(qrs, sample.code, true);
-    } else if (gap != 1) {
+    } else if (gap != 1 && !(gap == 2 && sample.gap_compensated)) {
+        // Preserve a candidate only across an isolated tick already bridged
+        // by the input filter. Only real samples can become peak locations.
         restart_envelope(qrs, sample.code, false);
     }
     qrs->state.last_sample = sample.sequence;

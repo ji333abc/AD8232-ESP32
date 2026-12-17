@@ -51,6 +51,16 @@ def capture_uart(port_name, seconds):
                     code = int(line)
                     if -32768 <= code <= 32767:
                         samples.append(code)
+                elif samples and line.startswith(b'# gap '):
+                    match = re.fullmatch(rb'# gap prev=(\d{1,10}) next=(\d{1,10}) missing=(\d{1,10})', line)
+                    if match:
+                        previous, following, missing = map(int, match.groups())
+                        # Accept sequence wrap, but ignore corrupt or inconsistent markers.
+                        distance = (following - previous) & 0xffffffff
+                        if max(following, previous) <= 0xffffffff and missing == distance - 1:
+                            samples.extend([None] * min(missing, target - len(samples)))
+                if len(samples) >= target:
+                    break
     if not samples:
         raise ValueError(f'No ADC codes on {port_name}. Check H1 and use the UART-enabled firmware.')
     return samples[:target], UART_SAMPLE_HZ, UART_CODES_PER_MV

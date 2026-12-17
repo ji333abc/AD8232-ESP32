@@ -12,7 +12,7 @@ void ecg_pipeline_init(ecg_pipeline_t *pipeline)
     pipeline->last_clip = 0;
     ecg_qrs_init(&pipeline->qrs, ECG_SAMPLE_HZ, BOARD_ADS1115_CODES_PER_MV);
     ecg_filter_init(&pipeline->filter, ECG_SAMPLE_HZ, ECG_DISPLAY_NOTCH_HZ, ECG_DISPLAY_NOTCH_Q,
-                    ECG_DISPLAY_LOWPASS_HZ, ECG_DISPLAY_BASELINE_HZ, ECG_DISPLAY_SPIKE_STEP_CODES,
+                    ECG_DISPLAY_LOWPASS_HZ, ECG_DISPLAY_SPIKE_STEP_CODES,
                     ECG_DISPLAY_SPIKE_NEIGHBORS_CODES);
 }
 
@@ -36,12 +36,15 @@ bool ecg_pipeline_push(ecg_pipeline_t *pipeline, uint32_t sequence, int16_t raw,
         signal = ECG_SIGNAL_INPUT_CLIP;
     }
     pipeline->pending_signal = signal;
-    if (!ecg_filter_push(&pipeline->filter, input, &result->wave)) {
+    int32_t detector_code = 0;
+    if (!ecg_filter_push(&pipeline->filter, input, &result->wave, &detector_code)) {
         return false;
     }
 
     if (result->signal == ECG_SIGNAL_LIVE || result->signal == ECG_SIGNAL_SIMULATION) {
-        result->beat = ecg_qrs_push(&pipeline->qrs, result->wave, &result->peak_sequence);
+        ecg_wave_sample_t detector = result->wave;
+        detector.code = detector_code;
+        result->beat = ecg_qrs_push(&pipeline->qrs, detector, &result->peak_sequence);
         result->bpm = ecg_qrs_bpm(&pipeline->qrs, result->wave.sequence);
         if (pipeline->qrs.state.noisy) {
             result->signal = ECG_SIGNAL_NOISY;
@@ -50,6 +53,5 @@ bool ecg_pipeline_push(ecg_pipeline_t *pipeline, uint32_t sequence, int16_t raw,
                pipeline->qrs.state.primed) {
         ecg_qrs_reset(&pipeline->qrs);
     }
-    ecg_filter_remove_baseline(&pipeline->filter, &result->wave);
     return true;
 }

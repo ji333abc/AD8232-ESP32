@@ -31,6 +31,7 @@ typedef struct {
 void ecg_pipeline_init(ecg_pipeline_t *pipeline);
 
 // The spike filter needs one point of lookahead. All fields describe the
-// previous input, including on transitions to or from a fault.
+// previous input, including on transitions to or from a fault. The display
+// removes baseline drift separately, after QRS detection.
 bool ecg_pipeline_push(ecg_pipeline_t *pipeline, uint32_t sequence, int16_t raw,
                        ecg_signal_t signal, ecg_result_t *result);
